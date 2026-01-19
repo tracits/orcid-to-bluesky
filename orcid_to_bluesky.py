@@ -62,7 +62,34 @@ def fetch_works(orcid_id: str):
     return groups
 
 
-def filter_recent(groups, days: int):
+def fetch_work_detail(orcid_id: str, put_code: str):
+    """Fetch full work detail including all contributors."""
+    url = f"{ORCID_API_BASE}/{orcid_id}/work/{put_code}"
+    headers = {"Accept": "application/vnd.orcid+json"}
+    try:
+        r = requests.get(url, headers=headers, timeout=30)
+        r.raise_for_status()
+        return r.json()
+    except Exception as e:
+        print(f"  Failed to fetch work detail {put_code}: {e}")
+        return None
+
+
+def extract_contributor_orcids(work_detail):
+    """Extract ORCID IDs from work contributors."""
+    orcids = []
+    if not work_detail:
+        return orcids
+    contributors = work_detail.get("contributors", {}).get("contributor", []) or []
+    for contrib in contributors:
+        orcid_obj = contrib.get("contributor-orcid") or {}
+        orcid_path = orcid_obj.get("path")
+        if orcid_path:
+            orcids.append(orcid_path)
+    return orcids
+
+
+def filter_recent(groups, days: int, orcid_id: str):
     """
     Keep works whose CREATED date is within the last `days`.
     Fall back to last-modified-date only if created-date is missing.
@@ -108,6 +135,8 @@ def filter_recent(groups, days: int):
                     "title": title,
                     "url": url,
                     "date": dt,
+                    "put_code": ws.get("put-code"),
+                    "source_orcid": orcid_id,
                 }
             )
 
@@ -117,8 +146,7 @@ def filter_recent(groups, days: int):
 
 
 def build_post_builder(
-    author_name: str,
-    orcid_profile_url: str,
+    author_names: list[tuple[str, str]],
     title: str,
     doi_url: str | None,
     hashtags: list[str],
@@ -126,14 +154,21 @@ def build_post_builder(
     """
     Build a Bluesky post with links and tags, truncating the title if needed
     to stay within MAX_CHARS characters.
+    author_names: list of (name, orcid_url) tuples
     """
 
     def make_builder(current_title: str):
         b = client_utils.TextBuilder()
 
-        # Name line, with ORCID link
+        # Name line, with ORCID links for all authors
         b.text("New paper from ")
-        b.link(author_name, orcid_profile_url)
+        for i, (name, url) in enumerate(author_names):
+            if i > 0:
+                if i == len(author_names) - 1:
+                    b.text(" and ")
+                else:
+                    b.text(", ")
+            b.link(name, url)
 
         # Title
         b.text("\n" + current_title)
@@ -200,49 +235,86 @@ def main():
 
     # Cache ORCID → name within a single run
     name_cache: dict[str, str] = {}
-
+    
+    # Track posted works by DOI to avoid duplicates
+    posted_dois: set[str] = set()
+    
+    # Collect all works from all authors first
+    all_works = []
     for oid in cfg["orcid_ids"]:
+        print(f"\n=== Checking {oid} ===")
+        groups = fetch_works(oid)
+        items = filter_recent(groups, int(cfg["days_back"]), oid)
+        all_works.extend(items)
+        print(f"  Found {len(items)} recent works")
+    
+    # Sort all works by date (newest first) and remove duplicates by put_code
+    seen_put_codes = set()
+    unique_works = []
+    for work in sorted(all_works, key=lambda x: x["date"], reverse=True):
+        # Use put_code + source_orcid as unique identifier
+        work_id = f"{work['source_orcid']}:{work['put_code']}"
+        if work_id not in seen_put_codes:
+            seen_put_codes.add(work_id)
+            unique_works.append(work)
+    
+    print(f"\n=== Processing {len(unique_works)} unique works ===")
+    
+    for item in unique_works:
         if posted >= max_posts:
             break
-
-        print(f"\n=== Checking {oid} ===")
-
-        if oid not in name_cache:
-            name_cache[oid] = fetch_orcid_name(oid)
-        author_name = name_cache[oid]
-
-        orcid_profile_url = f"https://orcid.org/{oid}"
-
-        groups = fetch_works(oid)
-        items = filter_recent(groups, int(cfg["days_back"]))
-
-        if not items:
-            print(f"  No recent works for {oid}")
+        
+        # Skip if we already posted this DOI
+        if item["url"] and item["url"] in posted_dois:
+            print(f"  Skipping duplicate DOI: {item['url']}")
             continue
+        
+        # Fetch full work detail to get all contributors
+        work_detail = fetch_work_detail(item["source_orcid"], item["put_code"])
+        if not work_detail:
+            print(f"  Skipping work {item['put_code']} (failed to fetch details)")
+            continue
+        
+        # Find which config authors are on this paper
+        paper_orcids = extract_contributor_orcids(work_detail)
+        matching_authors = []
+        
+        for config_orcid in cfg["orcid_ids"]:
+            if config_orcid in paper_orcids:
+                if config_orcid not in name_cache:
+                    name_cache[config_orcid] = fetch_orcid_name(config_orcid)
+                matching_authors.append((
+                    name_cache[config_orcid],
+                    f"https://orcid.org/{config_orcid}"
+                ))
+        
+        if not matching_authors:
+            print(f"  Skipping work (no config authors found on paper)")
+            continue
+        
+        print(f"  Found {len(matching_authors)} matching authors: {[a[0] for a in matching_authors]}")
+        
+        builder = build_post_builder(
+            author_names=matching_authors,
+            title=item["title"],
+            doi_url=item["url"],
+            hashtags=hashtags,
+        )
 
-        for item in items:
-            if posted >= max_posts:
-                break
+        text_preview = builder.build_text()
+        print(
+            "  Posting (preview):",
+            text_preview.replace("\n", " | "),
+            f"({len(text_preview)} chars)",
+        )
 
-            builder = build_post_builder(
-                author_name=author_name,
-                orcid_profile_url=orcid_profile_url,
-                title=item["title"],
-                doi_url=item["url"],
-                hashtags=hashtags,
-            )
+        client.send_post(builder)
+        
+        if item["url"]:
+            posted_dois.add(item["url"])
 
-            text_preview = builder.build_text()
-            print(
-                "  Posting (preview):",
-                text_preview.replace("\n", " | "),
-                f"({len(text_preview)} chars)",
-            )
-
-            client.send_post(builder)
-
-            posted += 1
-            time.sleep(1)
+        posted += 1
+        time.sleep(1)
 
     print(f"\nFinished. Posted {posted} items.")
 
